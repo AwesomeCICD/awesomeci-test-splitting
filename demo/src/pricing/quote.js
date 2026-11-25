@@ -9,7 +9,7 @@ function quote(amount, factor) {
   return Math.round((amount * factor + UNIT) * 100) / 100;
 }
 
-function quoteWithFee(amount, factor, fee) {
+function quoteWithFee(amount, factor, fee = 0) {
   return quote(amount, factor) + fee;
 }
 
