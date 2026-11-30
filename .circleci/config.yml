@@ -1,0 +1,20 @@
+version: 2.1
+# agent-ops: lets an agent ask CircleCI to do a small, allowlisted set of
+# things without a human at a laptop (issue #10). Push ops/request.json;
+# the ops job runs it on the FE container runner with vijay-context and
+# writes ops/results/<id>.json back to this branch. No LLM, no prompts.
+jobs:
+  ops:
+    docker:
+      - image: cimg/node:24.22.1
+    resource_class: awesomecicd/fe-container-runner-default
+    steps:
+      - checkout
+      - run:
+          name: Execute ops/request.json
+          command: ops/run.sh
+workflows:
+  ops:
+    jobs:
+      - ops:
+          context: vijay-context
