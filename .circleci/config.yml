@@ -1,0 +1,15 @@
+version: 2.1
+# ci-metrics holds JSON reports written by the ci-report job (issue #10).
+# Nothing runs here.
+jobs:
+  noop:
+    docker:
+      - image: cimg/node:24.22.1
+    resource_class: small.gen2
+    steps:
+      - run: echo noop
+workflows:
+  noop:
+    when: false
+    jobs:
+      - noop
