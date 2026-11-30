@@ -1,5 +1,14 @@
 version: 2.1
 
+# develop branch config (issue #10). main keeps its own config untouched.
+#
+# On develop:        classic 30x  +  smarter fixed 30x  +  smarter dynamic (2-30)
+# Branches off it:   classic 30x  +  smarter dynamic capped at 2-3
+# Scheduled (3x/day, "develop-flaky-3x-daily"): smarter fixed 30x only, with
+#                    the storefront flaky tests armed (fail in the 13 UTC run).
+# Every pipeline:    ci-report on the container runner writes timings, test
+#                    results and Insights flaky data to the ci-metrics branch.
+
 parameters:
   run-macos:
     type: boolean
@@ -10,12 +19,15 @@ parameters:
   run-smarter:
     type: boolean
     default: true
-  # Set to "all" to rebuild the TIA impact map from scratch (coverage on
-  # every test atom). Leave at "default" for normal runs.
+  # "all" rebuilds the develop TIA impact map from scratch.
   analyze-tests:
     type: enum
     enum: [default, all]
     default: default
+  # Make the storefront flaky tests fail on this run (verification only).
+  force-flaky:
+    type: boolean
+    default: false
 
 executors:
   linux-node:
@@ -23,7 +35,7 @@ executors:
       # Exact tag from the org's approved_language_images policy
       # (AwesomeCICD/circleci-policies). Other tags are rejected.
       - image: cimg/node:24.22.1
-    resource_class: medium
+    resource_class: medium.gen2
     environment:
       CI: "true"
   macos-node:
@@ -32,6 +44,10 @@ executors:
     resource_class: m4pro.medium
     environment:
       CI: "true"
+  fe-runner:
+    docker:
+      - image: cimg/node:24.22.1
+    resource_class: awesomecicd/fe-container-runner-default
 
 commands:
   ensure-node:
@@ -47,10 +63,26 @@ commands:
           name: Print Node version
           command: node --version && npm --version
 
+  demo-env:
+    steps:
+      - run:
+          name: Demo environment (flaky switch)
+          command: |
+            # Flaky tests are armed on develop only; branches off develop stay green.
+            if [ "${CIRCLE_BRANCH}" = "develop" ]; then
+              echo 'export DEMO_FLAKY=1' >> "$BASH_ENV"
+              echo "DEMO_FLAKY=1 (fail hour 13 UTC, now $(date -u +%H) UTC)"
+            fi
+            if [ "<< pipeline.parameters.force-flaky >>" = "true" ]; then
+              echo 'export DEMO_FLAKY_FORCE=1' >> "$BASH_ENV"
+              echo "DEMO_FLAKY_FORCE=1"
+            fi
+
   install-demo:
     steps:
       - checkout
       - ensure-node
+      - demo-env
       - restore_cache:
           keys:
             - demo-npm-v1-{{ checksum "demo/package-lock.json" }}
@@ -81,7 +113,14 @@ commands:
             curl -fLSs https://cli.circleci.com/install | bash
             circleci extension install testsuite
 
-  run-smarter-tests:
+  run-smarter:
+    parameters:
+      run-tests:
+        type: enum
+        enum: [impacted, all]
+      analyze-tests:
+        type: enum
+        enum: [none, impacted, all]
     steps:
       - install-demo
       - ensure-testsuite
@@ -89,17 +128,20 @@ commands:
           name: Run smarter tests
           command: |
             mkdir -p test-reports
-            echo "Dynamic parallelism picked ${CIRCLE_NODE_TOTAL} node(s) for this run."
-            circleci testsuite run "demo tests" --analyze-tests=<< pipeline.parameters.analyze-tests >>
+            ANALYZE="<< parameters.analyze-tests >>"
+            if [ "<< pipeline.parameters.analyze-tests >>" = "all" ]; then ANALYZE=all; fi
+            echo "Parallelism ${CIRCLE_NODE_TOTAL}, run-tests=<< parameters.run-tests >>, analyze-tests=${ANALYZE}"
+            circleci testsuite run "demo tests" \
+              --run-tests=<< parameters.run-tests >> \
+              --analyze-tests="${ANALYZE}"
       - store_test_results:
           path: test-reports
       - store_artifacts:
           path: test-reports
 
 jobs:
-  # Deliberately unoptimized: always the full suite, 15-wide, split by name
-  # (not timings). Unbalanced shards are the point — later-alphabet
-  # domains (users, warehouse) are heavier.
+  # Deliberately unoptimized: always the full suite, 30-wide, split by name
+  # (not timings). Unbalanced shards are the point.
   classic-tests:
     parameters:
       os:
@@ -107,22 +149,20 @@ jobs:
         default: linux-node
       parallelism:
         type: integer
-        default: 15
+        default: 30
     executor: << parameters.os >>
     parallelism: << parameters.parallelism >>
     environment:
-      DEMO_TEST_DELAY_MS: "300"
+      DEMO_TEST_DELAY_MS: "1000"
     steps:
       - install-demo
       - run:
           name: Discover and run the full suite
           command: |
             mkdir -p test-reports
-            echo "Classic path: run every demo test. No TIA, no test-suites, no timings split."
-            echo "Split by name only (circleci tests split --split-by=name). Parallelism ${CIRCLE_NODE_TOTAL}."
+            echo "Classic path: every demo test, split by name, parallelism ${CIRCLE_NODE_TOTAL}."
             TEST_FILES=$(circleci tests glob "demo/src/**/*.test.js")
             echo "Discovered $(printf '%s\n' "${TEST_FILES}" | sed '/^$/d' | wc -l | tr -d ' ') test files."
-            # Naive split — do not use --split-by=timings. Uneven shards are expected.
             SPLIT_FILES=$(printf '%s\n' "${TEST_FILES}" | circleci tests split --split-by=name)
             echo "This node (index ${CIRCLE_NODE_INDEX}) will run:"
             printf '%s\n' "${SPLIT_FILES}"
@@ -133,9 +173,8 @@ jobs:
       - store_artifacts:
           path: test-reports
 
-  # Upstream half of dynamic parallelism: runs the suite's discover + TIA
-  # selection without running tests, and publishes the selection under
-  # `key` so CircleCI can size the downstream test job's parallelism.
+  # Upstream half of dynamic parallelism: TIA selection without running
+  # tests, published under `key` so CircleCI can size the downstream job.
   smarter-list-tests:
     parameters:
       os:
@@ -143,66 +182,148 @@ jobs:
         default: linux-node
       key:
         type: string
+      run-tests:
+        type: enum
+        enum: [impacted, all]
+        default: impacted
     executor: << parameters.os >>
+    environment:
+      DEMO_TEST_DELAY_MS: "1000"
     steps:
       - install-demo
       - ensure-testsuite
       - run:
           name: List selected test atoms
-          command: circleci testsuite list-tests "demo tests" --key=<< parameters.key >>
+          command: |
+            circleci testsuite list-tests "demo tests" \
+              --key=<< parameters.key >> \
+              --run-tests=<< parameters.run-tests >>
 
-  # Same Jest flags and per-test delay as classic-tests, so the only
-  # differences are TIA, dynamic split and dynamic parallelism.
-  # `parallelism` is only the fallback (and full-suite ceiling); the real
-  # node count comes from the experimental.dynamic-parallelism stanza
-  # below. Feature-branch wow is one module on one node vs classic's
-  # 15-wide full suite.
-  smarter-tests:
+  # One job definition per parallelism story so the dynamic-parallelism
+  # stanza can key on unambiguous job names.
+  smarter-tests-30x:
     executor: linux-node
-    parallelism: 15
+    parallelism: 30
     environment:
-      DEMO_TEST_DELAY_MS: "300"
+      DEMO_TEST_DELAY_MS: "1000"
     steps:
-      - run-smarter-tests
+      - run-smarter:
+          run-tests: all
+          analyze-tests: impacted
 
-  # Separate job (not a parameterized smarter-tests) so the
-  # dynamic-parallelism stanza can key on an unambiguous job name.
+  smarter-tests-dynamic:
+    executor: linux-node
+    parallelism: 30
+    environment:
+      DEMO_TEST_DELAY_MS: "1000"
+    steps:
+      - run-smarter:
+          run-tests: all
+          analyze-tests: none
+
+  smarter-tests-feature:
+    executor: linux-node
+    parallelism: 3
+    environment:
+      DEMO_TEST_DELAY_MS: "1000"
+    steps:
+      - run-smarter:
+          run-tests: impacted
+          analyze-tests: none
+
   smarter-tests-macos:
     executor: macos-node
     parallelism: 2
     environment:
       DEMO_TEST_DELAY_MS: "300"
     steps:
-      - run-smarter-tests
+      - run-smarter:
+          run-tests: impacted
+          analyze-tests: none
+
+  # Runs on the FE container runner with vijay-context. Waits for the rest
+  # of the pipeline, then publishes a JSON report to the ci-metrics branch.
+  ci-report:
+    executor: fe-runner
+    environment:
+      PIPELINE_ID: << pipeline.id >>
+      PIPELINE_NUMBER: << pipeline.number >>
+      TRIGGER_SOURCE: << pipeline.trigger_source >>
+    steps:
+      - checkout
+      - run:
+          name: Publish pipeline report to ci-metrics
+          no_output_timeout: 45m
+          command: .circleci/scripts/ci-report.sh
 
 workflows:
+  # --- develop pushes and branches off develop -------------------------------
   classic-full-suite:
     when:
       and:
         - equal: [true, << pipeline.parameters.run-classic >>]
         - equal: [false, << pipeline.parameters.run-macos >>]
+        - not:
+            equal: [scheduled_pipeline, << pipeline.trigger_source >>]
     jobs:
       - classic-tests:
-          name: classic-tests
+          name: classic-tests-30x
           os: linux-node
-          parallelism: 15
+          parallelism: 30
 
-  smarter-testing:
+  # develop only (pushes and the 3x/day schedule): fixed 30x, refreshes the
+  # develop impact data.
+  smarter-testing-30x:
     when:
       and:
         - equal: [true, << pipeline.parameters.run-smarter >>]
         - equal: [false, << pipeline.parameters.run-macos >>]
+        - equal: [develop, << pipeline.git.branch >>]
+    jobs:
+      - smarter-tests-30x
+
+  # develop pushes only: same suite, parallelism chosen by CircleCI (2-30).
+  smarter-testing-dynamic:
+    when:
+      and:
+        - equal: [true, << pipeline.parameters.run-smarter >>]
+        - equal: [false, << pipeline.parameters.run-macos >>]
+        - equal: [develop, << pipeline.git.branch >>]
+        - not:
+            equal: [scheduled_pipeline, << pipeline.trigger_source >>]
     jobs:
       - smarter-list-tests:
-          name: smarter-list-tests
-          os: linux-node
-          key: demo-tests-linux-parallelism
-      - smarter-tests:
+          name: smarter-list-tests-dynamic
+          key: develop-dynamic-parallelism
+          run-tests: all
+      - smarter-tests-dynamic:
           requires:
-            - smarter-list-tests
+            - smarter-list-tests-dynamic
 
-  # macOS is the same jobs on a different executor — not the timing showcase.
-  # Parallelism is capped at 2 so we do not spin 15 macOS VMs. Linux classic is the contrast.
+  # Branches off develop: TIA-selected tests, 2-3 nodes.
+  smarter-testing-feature:
+    when:
+      and:
+        - equal: [true, << pipeline.parameters.run-smarter >>]
+        - equal: [false, << pipeline.parameters.run-macos >>]
+        - not:
+            equal: [develop, << pipeline.git.branch >>]
+    jobs:
+      - smarter-list-tests:
+          name: smarter-list-tests-feature
+          key: feature-parallelism
+      - smarter-tests-feature:
+          requires:
+            - smarter-list-tests-feature
+
+  ci-report:
+    when:
+      equal: [false, << pipeline.parameters.run-macos >>]
+    jobs:
+      - ci-report:
+          context: vijay-context
+
+  # --- macOS (unchanged behaviour, opt-in via run-macos) ----------------------
   classic-full-suite-macos:
     when:
       and:
@@ -228,18 +349,19 @@ workflows:
           requires:
             - smarter-list-tests-macos
 
-# Dynamic parallelism (Smarter Testing, experimental syntax — will change).
-# Each key is a test job name; `key` must match the --key passed to
-# `circleci testsuite list-tests` in the upstream job. With no `target`,
-# CircleCI scales `max` by the share of the suite TIA selected: the full
-# suite on main gets `max`, a one-module feature branch drops to `min`.
+# Dynamic parallelism (Smarter Testing, experimental syntax).
+# Each key is a test job name; `key` must match --key in the upstream job.
 # https://circleci.com/docs/guides/test/set-parallelism-dynamically/
 experimental:
   dynamic-parallelism:
-    smarter-tests:
-      key: demo-tests-linux-parallelism
-      min: 1
-      max: 15
+    smarter-tests-dynamic:
+      key: develop-dynamic-parallelism
+      min: 2
+      max: 30
+    smarter-tests-feature:
+      key: feature-parallelism
+      min: 2
+      max: 3
     smarter-tests-macos:
       key: demo-tests-macos-parallelism
       min: 1
