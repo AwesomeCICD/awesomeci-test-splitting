@@ -81,7 +81,13 @@ path="reports/${safe_branch}/${PIPELINE_NUMBER}.json"
 body=$(jq -n --arg msg "[skip ci] report ${safe_branch} #${PIPELINE_NUMBER}" \
   --arg content "$(printf '%s' "${report}" | base64 -w0)" --arg branch "${OUT_BRANCH}" \
   '{message: $msg, content: $content, branch: $branch}')
-curl -fsS --retry 3 -X PUT \
+mkdir -p /tmp/ci-report && printf '%s' "${report}" > /tmp/ci-report/report.json
+code=$(curl -sS -o /tmp/ci-report/gh-response.json -w '%{http_code}' --retry 3 -X PUT \
   -H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Accept: application/vnd.github+json" \
-  "https://api.github.com/repos/${GH_REPO}/contents/${path}" -d "${body}" >/dev/null
-echo "Published ${path} on ${OUT_BRANCH}"
+  "https://api.github.com/repos/${GH_REPO}/contents/${path}" -d "${body}" || echo 000)
+if [ "${code}" -ge 200 ] && [ "${code}" -lt 300 ]; then
+  echo "Published ${path} on ${OUT_BRANCH}"
+else
+  # Reporting is best-effort: never turn the demo pipeline red.
+  echo "WARNING: GitHub write returned HTTP ${code}; report kept as a job artifact only."
+fi

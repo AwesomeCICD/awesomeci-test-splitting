@@ -255,6 +255,8 @@ jobs:
           name: Publish pipeline report to ci-metrics
           no_output_timeout: 45m
           command: .circleci/scripts/ci-report.sh
+      - store_artifacts:
+          path: /tmp/ci-report
 
 workflows:
   # --- develop pushes and branches off develop -------------------------------
