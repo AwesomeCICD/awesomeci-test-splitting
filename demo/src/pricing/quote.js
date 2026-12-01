@@ -13,6 +13,7 @@ function quoteWithFee(amount, factor, fee) {
   return quote(amount, factor) + fee;
 }
 
+// Feature branch tweak: clamp is unchanged, comment only touches quote.js for TIA.
 function clampQuote(value, min, max) {
   return Math.min(max, Math.max(min, value));
 }
