@@ -135,6 +135,7 @@ Then open any other node: each logs `Analyzed 12–16 tests in ~26–30s`. Analy
 
 - Analysis re-runs each test file with coverage to record which source files it touches. That is the impact data: a list of files with content hashes, and for each test file, the files it covers.
 - `main` builds and maintains that data. Feature branches use it to run only impacted tests.
+- A branch is compared with the closest of the last 100 analysis runs, usually the one it was cut from, not just the latest. A branch that's a few days behind `main` doesn't run tests for everything merged since. No config change, and billing is unchanged ([changelog, 2026-12-03](https://circleci.com/changelog/test-selection-now-matches-each-branch-with-its-closest-impact-data/)).
 - The wow is **not** the `main` run — it is the feature branch next.
 
 The primary-node behavior and the spread of analysis across nodes come from these job logs; the docs don’t describe them. Present them as “here’s what the logs show.”
@@ -164,6 +165,24 @@ The primary-node behavior and the spread of analysis across nodes come from thes
 - `max-auto-rerun: 1` is configured; you will only see a rerun if a test atom fails.
 
 If you have no impact data yet, every test is treated as new and all of them run. Call that out; do not fake skipped tests.
+
+### Test Analytics: the project view (optional, 1 min)
+
+Test Analytics is generally available and free on every plan for projects that run tests with `circleci testsuite run`, which this one does ([changelog, 2026-12-02](https://circleci.com/changelog/test-analytics-is-out-of-beta-and-free/)).
+
+**Clicks**
+
+1. Open the project's **Insights** page → **Test Analytics**.
+2. Point at the project-level numbers: success rate, flaky test runs, test runs per day and average runtime per job.
+3. Open one test, for example one from `demo/src/pricing/quote.test.js`: its duration, flakiness and success rate.
+4. With test selection on, Test Analytics also shows the **time Smarter Testing saved**. That's the TIA moment you just showed, added up across runs.
+
+**Say**
+
+- The job's **Tests** tab is one run. Test Analytics is the health of the whole suite over time.
+- It's free with `circleci testsuite run`. Projects on the older test commands keep Test Insights instead.
+
+**Don't say** that Test Analytics shows the impact data. It doesn't: use `circleci testsuite impact` for that (see below).
 
 ## 6:00–8:00 — CLI (real commands)
 
